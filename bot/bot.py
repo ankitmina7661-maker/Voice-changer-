@@ -6,7 +6,7 @@ import tempfile
 
 import httpx
 import imageio_ffmpeg
-from gradio_client import Client
+from gradio_client import Client, handle_file
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import (
@@ -24,7 +24,6 @@ log = logging.getLogger("free-voice-bot")
 
 # ---------- Config (Railway Variables se aayega) ----------
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 SPACE_ID = os.environ.get("SPACE_ID", "").strip()  # example: ankit/voice-clone
 STT_LANGUAGE = os.environ.get("STT_LANGUAGE", "hi").strip()
 LATIN_LANG = os.environ.get("LATIN_LANG", "en").strip() or "en"
@@ -34,7 +33,6 @@ ALLOWED = {int(x) for x in ALLOWED_RAW.split(",") if x.strip().isdigit()}
 MAX_CHARS = 400
 SPACE_TIMEOUT = 600
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 http: httpx.AsyncClient = None  # type: ignore
 _space_client = None
@@ -73,9 +71,9 @@ async def run_ffmpeg(data: bytes, out_args: list, out_ext: str) -> bytes:
             return f.read()
 
 
-async def to_mp3(data: bytes) -> bytes:
+async def to_wav16k(data: bytes) -> bytes:
     return await run_ffmpeg(
-        data, ["-vn", "-ar", "16000", "-ac", "1", "-b:a", "64k"], "mp3"
+        data, ["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"], "wav"
     )
 
 
@@ -87,34 +85,32 @@ async def to_ogg_opus(data: bytes) -> bytes:
     )
 
 
-async def transcribe(mp3_bytes: bytes) -> str:
-    data = {"model": "whisper-large-v3", "response_format": "json", "temperature": "0"}
-    if STT_LANGUAGE:
-        data["language"] = STT_LANGUAGE
-    r = await http.post(
-        GROQ_URL,
-        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-        data=data,
-        files={"file": ("audio.mp3", mp3_bytes, "audio/mpeg")},
-    )
-    if r.status_code >= 400:
-        raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
-    return (r.json().get("text") or "").strip()
-
-
-def call_space(text: str, lang: str) -> str:
-    """Blocking call: apne Hugging Face Space se cloned voice (wav) mangwata hai."""
+def get_client() -> Client:
     global _space_client
-    try:
-        if _space_client is None:
-            _space_client = Client(SPACE_ID, verbose=False)
-        job = _space_client.submit(text, lang, api_name="/speak")
-        res = job.result(timeout=SPACE_TIMEOUT)
-    except Exception:
-        _space_client = None
-        raise
+    if _space_client is None:
+        _space_client = Client(SPACE_ID, verbose=False)
+    return _space_client
+
+
+def reset_client():
+    global _space_client
+    _space_client = None
+
+
+def first_item(res):
     if isinstance(res, (list, tuple)):
-        res = res[0]
+        res = res[0] if res else None
+    return res
+
+
+def call_space_tts(text: str, lang: str) -> str:
+    """Blocking: Space se cloned voice (wav file path) mangwata hai."""
+    try:
+        job = get_client().submit(text, lang, api_name="/speak")
+        res = first_item(job.result(timeout=SPACE_TIMEOUT))
+    except Exception:
+        reset_client()
+        raise
     if isinstance(res, dict):
         res = res.get("value") or res.get("path") or res.get("name")
     if isinstance(res, dict):
@@ -124,17 +120,33 @@ def call_space(text: str, lang: str) -> str:
     return res
 
 
+def call_space_stt(wav_bytes: bytes) -> str:
+    """Blocking: Space ke Whisper se audio ko text banata hai."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "input.wav")
+        with open(path, "wb") as f:
+            f.write(wav_bytes)
+        try:
+            job = get_client().submit(
+                handle_file(path), STT_LANGUAGE, api_name="/transcribe"
+            )
+            res = first_item(job.result(timeout=SPACE_TIMEOUT))
+        except Exception:
+            reset_client()
+            raise
+    return str(res or "").strip()
+
+
 async def synth(text: str) -> bytes:
     lang = detect_lang(text)
-    wav_path = await asyncio.to_thread(call_space, text, lang)
+    wav_path = await asyncio.to_thread(call_space_tts, text, lang)
     with open(wav_path, "rb") as f:
         return f.read()
 
 
 async def send_voice(update: Update, wav_bytes: bytes):
-    msg = update.message
     ogg = await to_ogg_opus(wav_bytes)
-    await msg.reply_voice(voice=ogg)
+    await update.message.reply_voice(voice=ogg)
 
 
 def friendly_error(e: Exception) -> str:
@@ -164,7 +176,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "नमस्ते! 🎙️\n\n"
         "मुझे टेक्स्ट लिखकर भेजो या वॉइस/ऑडियो भेजो, "
         "मैं उसे क्लोन की हुई आवाज़ में बदलकर वॉइस मैसेज भेज दूँगा।\n\n"
-        "ध्यान रखो: फ्री वर्ज़न है, इसलिए आवाज़ बनने में 1-2 मिनट लग सकते हैं।"
+        "ध्यान रखो: फ्री वर्ज़न है, इसलिए आवाज़ बनने में 1-3 मिनट लग सकते हैं।"
     )
 
 
@@ -201,8 +213,8 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.chat.send_action(ChatAction.RECORD_VOICE)
         tg_file = await media.get_file()
         raw = bytes(await tg_file.download_as_bytearray())
-        mp3 = await to_mp3(raw)
-        text = await transcribe(mp3)
+        wav16 = await to_wav16k(raw)
+        text = await asyncio.to_thread(call_space_stt, wav16)
         if not text:
             await msg.reply_text("आवाज़ समझ नहीं आई, दोबारा साफ़ बोलकर भेजो।")
             return
@@ -236,8 +248,6 @@ async def post_shutdown(app):
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN variable set nahi hai")
-    if not GROQ_API_KEY:
-        raise SystemExit("GROQ_API_KEY variable set nahi hai")
     if not SPACE_ID:
         raise SystemExit("SPACE_ID variable set nahi hai (example: username/voice-clone)")
 
