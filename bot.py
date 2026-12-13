@@ -146,7 +146,7 @@ async def send_voice(update: Update, wav_bytes: bytes):
 
 
 def friendly_error(e: Exception) -> str:
-    return f"❌ आवाज़ नहीं बन पाई।\n\nDetail: {str(e)[:350]}"
+    return f"❌ Could not generate the voice.\n\nDetail: {str(e)[:350]}"
 
 
 # ---------- Handlers ----------
@@ -154,9 +154,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
         return
     await update.message.reply_text(
-        "नमस्ते! 🎙️\n\n"
-        "मुझे टेक्स्ट लिखकर भेजो या वॉइस/ऑडियो भेजो, "
-        "मैं उसे क्लोन की हुई आवाज़ में बदलकर वॉइस मैसेज भेज दूँगा।"
+        "Hello! 🎙️\n\n"
+        "Send me any text, voice message or audio, "
+        "and I will reply with it spoken in the cloned voice."
     )
 
 
@@ -168,7 +168,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if len(text) > MAX_CHARS:
         await update.message.reply_text(
-            f"टेक्स्ट बहुत लंबा है। {MAX_CHARS} अक्षर से कम भेजो।"
+            f"Text is too long. Please send less than {MAX_CHARS} characters."
         )
         return
     try:
@@ -194,7 +194,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         wav_in = await to_wav24k(raw)
         text = await gradium_stt(wav_in)
         if not text:
-            await msg.reply_text("आवाज़ समझ नहीं आई, दोबारा साफ़ बोलकर भेजो।")
+            await msg.reply_text("I could not understand the audio. Please speak clearly and send it again.")
             return
         if len(text) > MAX_CHARS:
             text = text[:MAX_CHARS]
